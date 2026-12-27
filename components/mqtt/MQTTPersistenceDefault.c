@@ -553,7 +553,11 @@ int clearUnix(char *dirname)
 			lstat(dir_entry->d_name, &stat_info);
 			if(S_ISREG(stat_info.st_mode))
 			{
+#if __XTENSA__
+				if ( remove(dir_entry->d_name) != 0 && errno != ENOENT )
+#else
 				if ( remove(dir_entry->d_name) != 0 )
+#endif
 					rc = MQTTCLIENT_PERSISTENCE_ERROR;
 			}
 		}
