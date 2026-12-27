@@ -978,8 +978,9 @@ void luaV_execute(lua_State *L) {
         settableProtected(L, upval, rb, rc);
 
 		#if LUA_USE_ROTABLE
+		rc = RKC(i);
 		if ((ttype(rc) == LUA_TNIL)) {
-			luaC_fullgc(L, 0);
+			Protect(luaC_fullgc(L, 0));
 		}
 		#endif
 

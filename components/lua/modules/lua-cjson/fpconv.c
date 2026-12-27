@@ -32,8 +32,17 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
+#if __XTENSA__
+#include <math.h>
+#endif
 
 #include "fpconv.h"
+
+/* Workaround for MSVC */
+#ifdef _MSC_VER
+#define inline __inline
+#define snprintf sprintf_s
+#endif
 
 /* Lua CJSON assumes the locale is the same for all threads within a
  * process and doesn't change after initialisation.
@@ -49,7 +58,7 @@ static char locale_decimal_point = '.';
  * localconv() may not be thread safe (=>crash), and nl_langinfo() is
  * not supported on some platforms. Use sprintf() instead - if the
  * locale does change, at least Lua CJSON won't crash. */
-static void fpconv_update_locale()
+static void fpconv_update_locale(void)
 {
     char buf[8];
 
@@ -150,11 +159,15 @@ double fpconv_strtod(const char *nptr, char **endptr)
 }
 
 /* "fmt" must point to a buffer of at least 6 characters */
+#if __XTENSA__
+static void set_number_format(char *fmt, int precision, char specifier)
+#else
 static void set_number_format(char *fmt, int precision)
+#endif
 {
     int d1, d2, i;
 
-    assert(1 <= precision && precision <= 14);
+    assert(1 <= precision && precision <= 16);
 
     /* Create printf format (%.14g) from precision */
     d1 = precision / 10;
@@ -166,13 +179,59 @@ static void set_number_format(char *fmt, int precision)
         fmt[i++] = '0' + d1;
     }
     fmt[i++] = '0' + d2;
+#if __XTENSA__
+    fmt[i++] = specifier;
+#else
     fmt[i++] = 'g';
+#endif
     fmt[i] = 0;
 }
 
 /* Assumes there is always at least 32 characters available in the target buffer */
 int fpconv_g_fmt(char *str, double num, int precision)
 {
+#if __XTENSA__
+    //directly write to str, no need to create buf on the stack on every call
+    char fmt[6];
+    int len;
+
+    if (num == 0.0) {
+        num = 0.0; /* Normalize -0.0 to 0 */
+    }
+
+    if (floor(num) == num && fabs(num) < 1e16) {
+        /* Exact integers up to 16 digits */
+        len = snprintf(str, FPCONV_G_FMT_BUFSIZE, "%.0f", num);
+    } else if (fabs(num) >= 1e12 || fabs(num) < 1e-6) {
+        /* Very large or very small floats: safe scientific/general notation */
+        set_number_format(fmt, precision, 'g');
+        len = snprintf(str, FPCONV_G_FMT_BUFSIZE, fmt, num);
+    } else {
+        /* Standard floats: round to fixed decimals ... */
+        int dec = (precision > 6) ? 3 : precision;
+        set_number_format(fmt, dec, 'f');
+        len = snprintf(str, FPCONV_G_FMT_BUFSIZE, fmt, num);
+        /* ... and strip trailing zeros */
+        while (len > 0 && str[len - 1] == '0') len--;
+        if (len > 0 && str[len - 1] == locale_decimal_point) len--;
+        /* make sure we don't encode as -0 */
+        if (len == 2 && str[0] == '-' && str[1] == '0') {
+            str[0] = '0';
+            len = 1;
+        }
+        str[len] = '\0';
+    }
+
+    /* Translate locale decimal point in-place if required */
+    if (locale_decimal_point != '.') {
+        for (int i = 0; i < len; i++) {
+            if (str[i] == locale_decimal_point) {
+                str[i] = '.';
+                break;
+            }
+        }
+    }
+#else
     char buf[FPCONV_G_FMT_BUFSIZE];
     char fmt[6];
     int len;
@@ -193,10 +252,11 @@ int fpconv_g_fmt(char *str, double num, int precision)
         *str++ = (*b == locale_decimal_point ? '.' : *b);
     } while(*b++);
 
+#endif
     return len;
 }
 
-void fpconv_init()
+void fpconv_init(void)
 {
     fpconv_update_locale();
 }

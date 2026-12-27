@@ -144,17 +144,30 @@ int IRAM_ATTR pthread_mutex_lock(pthread_mutex_t *mut) {
 }
 
 int IRAM_ATTR pthread_mutex_unlock(pthread_mutex_t *mut) {
-    if (!mut) {
+    if (!mut || !(*mut) || (*mut == PTHREAD_MUTEX_INITIALIZER)) {
         return EINVAL;
     }
 
     struct pthread_mutex *mutex = ( struct pthread_mutex *)(*mut);
 
+    if (!mutex->sem) {
+        return EINVAL;
+    }
+
+    // Prevent FreeRTOS assert if current task does not own the mutex
+    if (xSemaphoreGetMutexHolder(mutex->sem) != xTaskGetCurrentTaskHandle()) {
+        return EPERM;
+    }
+
     // Unlock
     if (mutex->type == PTHREAD_MUTEX_RECURSIVE) {
-        xSemaphoreGiveRecursive(mutex->sem);
+        if (xSemaphoreGiveRecursive(mutex->sem) != pdTRUE) {
+            return EPERM;
+        }
     } else {
-        xSemaphoreGive(mutex->sem);
+        if (xSemaphoreGive(mutex->sem) != pdTRUE) {
+            return EPERM;
+        }
     }
 
     return 0;
@@ -191,19 +204,24 @@ int pthread_mutex_trylock(pthread_mutex_t *mut) {
 }
 
 int pthread_mutex_destroy(pthread_mutex_t *mut) {
-    if (!mut) {
+    if (!mut || !(*mut) || (*mut == PTHREAD_MUTEX_INITIALIZER)) {
         return EINVAL;
     }
 
     struct pthread_mutex *mutex = ( struct pthread_mutex *)(*mut);
 
-    if (mutex->type == PTHREAD_MUTEX_RECURSIVE) {
-        xSemaphoreGiveRecursive(mutex->sem);
-    } else {
-        xSemaphoreGive(mutex->sem);
+    if (mutex->sem) {
+        // don't destroy a mutex that is currently locked by a task
+        if (xSemaphoreGetMutexHolder(mutex->sem) != NULL) {
+            return EBUSY;
+        }
+
+        vSemaphoreDelete(mutex->sem);
+        mutex->sem = NULL;
     }
-    
-    vSemaphoreDelete(mutex->sem);
+
+    free(mutex);
+    *mut = PTHREAD_MUTEX_INITIALIZER;
 
     return 0;
 }

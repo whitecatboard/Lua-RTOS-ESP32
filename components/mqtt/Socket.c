@@ -107,7 +107,9 @@ int Socket_error(char* aString, int sock)
 	int errno;
 #endif
 
+#if !__XTENSA__
 	FUNC_ENTRY;
+#endif
 #if defined(WIN32) || defined(WIN64)
 	errno = WSAGetLastError();
 #endif
@@ -116,7 +118,9 @@ int Socket_error(char* aString, int sock)
 		if (strcmp(aString, "shutdown") != 0 || (errno != ENOTCONN && errno != ECONNRESET))
 			Log(TRACE_MINIMUM, -1, "Socket error %s(%d) in %s for socket %d", strerror(errno), errno, aString, sock);
 	}
+#if !__XTENSA__
 	FUNC_EXIT_RC(errno);
+#endif
 	return errno;
 }
 
@@ -610,7 +614,8 @@ int Socket_close_only(int socket)
 #else
 	if (shutdown(socket, SHUT_WR) == SOCKET_ERROR)
 		Socket_error("shutdown", socket);
-	if ((rc = recv(socket, NULL, (size_t)0, 0)) == SOCKET_ERROR)
+	char buffer[100]; //actually remove the received content from the underlying transport
+	if ((rc = recv(socket, buffer, sizeof(buffer), 0)) == SOCKET_ERROR)
 		Socket_error("shutdown", socket);
 	if ((rc = close(socket)) == SOCKET_ERROR)
 		Socket_error("close", socket);
@@ -713,6 +718,9 @@ int Socket_new(char* addr, int port, int* sock)
 #endif
 		if (res->ai_family == AF_INET)
 		{
+#if __XTENSA__
+			memset(&address.sin_zero, 0, sizeof(address.sin_zero));
+#endif
 			address.sin_port = htons(port);
 			address.sin_family = family = AF_INET;
 			address.sin_addr = ((struct sockaddr_in*)(res->ai_addr))->sin_addr;
@@ -930,7 +938,11 @@ int Socket_continueWrites(fd_set* pwset)
 	ListElement* curpending = s.write_pending->first;
 
 	FUNC_ENTRY;
+#if __XTENSA__
+	while (curpending && curpending->content)
+#else
 	while (curpending)
+#endif
 	{
 		int socket = *(int*)(curpending->content);
 		int rc = 0;
