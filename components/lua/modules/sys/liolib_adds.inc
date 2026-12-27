@@ -274,7 +274,7 @@ static int f_send (lua_State *L) {
             if (c != 'C') {
             	uart_ll_set_raw(0);
             	uart_ll_unlock(CONSOLE_UART);
-            	return luaL_error(L, "unnexpected input");
+            	return luaL_error(L, "unexpected input");
             }
 
             if (!uart_read(CONSOLE_UART, &c, 2000)) {
@@ -286,7 +286,7 @@ static int f_send (lua_State *L) {
             if (c != '\n') {
             	uart_ll_set_raw(0);
             	uart_ll_unlock(CONSOLE_UART);
-            	return luaL_error(L, "unnexpected input");
+            	return luaL_error(L, "unexpected input");
             }
             
             // Send chunk size
@@ -297,7 +297,7 @@ static int f_send (lua_State *L) {
             uart_ll_unlock(CONSOLE_UART);
 
             if (error) {
-            	return luaL_error(L, "unnexpected input");
+            	return luaL_error(L, "unexpected input");
             } else {
             	return luaL_error(L, "timeout");
             }
