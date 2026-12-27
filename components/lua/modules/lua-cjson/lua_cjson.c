@@ -880,7 +880,9 @@ static void json_append_number(lua_State *l, json_config_t *cfg,
                                int lindex)
 {
     int len;
+#if !__XTENSA__
     double num;
+#endif
 
 #if LUA_VERSION_NUM >= 503
     if (lua_isinteger(l, lindex)) {
@@ -891,7 +893,11 @@ static void json_append_number(lua_State *l, json_config_t *cfg,
         return;
     }
 #endif
+#if __XTENSA__
+    double num = lua_tonumber(l, lindex);
+#else
     num = lua_tonumber(l, lindex);
+#endif
 
     if (cfg->encode_invalid_numbers == 0) {
         /* Prevent encoding invalid numbers */
