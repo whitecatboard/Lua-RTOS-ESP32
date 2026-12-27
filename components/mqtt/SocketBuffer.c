@@ -197,6 +197,11 @@ char* SocketBuffer_getQueuedData(int socket, size_t bytes, size_t* actual_len)
 		else
 			queue->buf = realloc(queue->buf, bytes);
 		queue->buflen = bytes;
+#if __XTENSA__
+    // if newmem malloc failed above, make sure buflen is zero
+    // this reflects the changes from https://github.com/eclipse/paho.mqtt.c/commit/5a9e2e407073b8faed55dff8a4c3f66ee6980f6c
+    if (0==queue->buf) queue->buflen = 0;
+#endif
 	}
 
 	FUNC_EXIT;

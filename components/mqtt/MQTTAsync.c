@@ -1165,6 +1165,9 @@ static void MQTTAsync_freeCommand1(MQTTAsync_queuedCommand *command)
 		if (command->command.details.pub.destinationName)
 			free(command->command.details.pub.destinationName);
 		command->command.details.pub.destinationName = NULL;
+#if __XTENSA__
+		if(command->command.details.pub.payload)
+#endif
 		free(command->command.details.pub.payload);
 		command->command.details.pub.payload = NULL;
 	}
@@ -1183,7 +1186,9 @@ static void MQTTAsync_writeComplete(int socket, int rc)
 
 	FUNC_ENTRY;
 	/* a partial write is now complete for a socket - this will be on a publish*/
-
+#if __XTENSA__
+  MQTTAsync_lock_mutex(mqttasync_mutex);
+#endif
 	MQTTProtocol_checkPendingWrites();
 
 	/* find the client using this socket */
@@ -1203,7 +1208,11 @@ static void MQTTAsync_writeComplete(int socket, int rc)
 			while (ListNextElement(m->responses, &cur_response))
 			{
 				com = (MQTTAsync_queuedCommand*)(cur_response->content);
+#if __XTENSA__
+        if (&com->command == m->pending_write)
+#else
 				if (com->client->pending_write == m->pending_write)
+#endif
 					break;
 			}
 
@@ -1244,6 +1253,9 @@ static void MQTTAsync_writeComplete(int socket, int rc)
 			m->pending_write = NULL;
 		}
 	}
+#if __XTENSA__
+  MQTTAsync_unlock_mutex(mqttasync_mutex);
+#endif
 	FUNC_EXIT;
 }
 
@@ -1416,6 +1428,10 @@ static int MQTTAsync_processCommand(void)
 			}
 			else
 			{
+#if __XTENSA__
+        if (rc != SOCKET_ERROR)
+          command->command.details.pub.payload = NULL; /* this will be freed by the protocol code */
+#endif
 				if (rc != SOCKET_ERROR)
 				  command->command.details.pub.destinationName = NULL; /* this will be freed by the protocol code */
 				command->client->pending_write = &command->command;
@@ -1674,6 +1690,10 @@ static thread_return_type WINAPI MQTTAsync_sendThread(void* n)
 			if (MQTTAsync_processCommand() == 0)
 				break;  /* no commands were processed, so go into a wait */
 		}
+#if __XTENSA__
+		if (tostop) continue; //if we should stop, don't call Thread_wait_cond as it would crash in xQueueGenericSend
+#endif
+
 #if !defined(WIN32) && !defined(WIN64)
 		if ((rc = Thread_wait_cond(send_cond, 1)) != 0 && rc != ETIMEDOUT)
 			Log(LOG_ERROR, -1, "Error %d waiting for condition variable", rc);
@@ -1864,9 +1884,16 @@ exit:
 void MQTTAsync_freeMessage(MQTTAsync_message** message)
 {
 	FUNC_ENTRY;
+#if __XTENSA__
+if (0 != message && 0 != *message) {
+	if (0!=(*message)->payload)
+#endif
 	free((*message)->payload);
 	free(*message);
 	*message = NULL;
+#if __XTENSA__
+}
+#endif
 	FUNC_EXIT;
 }
 
@@ -1968,9 +1995,15 @@ static thread_return_type WINAPI MQTTAsync_receiveThread(void* n)
 			Log(TRACE_MINIMUM, -1, "Error from MQTTAsync_cycle() - removing socket %d", sock);
 			if (m->c->connected == 1)
 			{
+#if __XTENSA__
+#else
 				MQTTAsync_unlock_mutex(mqttasync_mutex);
+#endif
 				MQTTAsync_disconnect_internal(m, 0);
+#if __XTENSA__
+#else
 				MQTTAsync_lock_mutex(mqttasync_mutex);
+#endif
 			}
 			else if (m->c->connect_state != 0)
 				nextOrClose(m, rc, "socket error");
@@ -2623,7 +2656,11 @@ int MQTTAsync_connect(MQTTAsync handle, const MQTTAsync_connectOptions* options)
 		if (m->c->sslopts->struct_version >= 2)
 		{
 			m->c->sslopts->verify = options->ssl->verify;
+#if __XTENSA__
+      if (options->ssl->CApath)
+#else
 			if (m->c->sslopts->CApath)
+#endif
 				m->c->sslopts->CApath = MQTTStrdup(options->ssl->CApath);
 		}
 #if __XTENSA__
@@ -3020,6 +3057,9 @@ static int MQTTAsync_countBufferedMessages(MQTTAsyncs* m)
 	ListElement* current = NULL;
 	int count = 0;
 
+#if __XTENSA__
+  MQTTAsync_lock_mutex(mqttcommand_mutex);
+#endif
 	while (ListNextElement(commands, &current))
 	{
 		MQTTAsync_queuedCommand* cmd = (MQTTAsync_queuedCommand*)(current->content);
@@ -3027,6 +3067,9 @@ static int MQTTAsync_countBufferedMessages(MQTTAsyncs* m)
 		if (cmd->client == m && cmd->command.type == PUBLISH)
 			count++;
 	}
+#if __XTENSA__
+  MQTTAsync_unlock_mutex(mqttcommand_mutex);
+#endif
 	return count;
 }
 
