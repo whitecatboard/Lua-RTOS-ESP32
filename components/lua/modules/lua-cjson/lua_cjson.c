@@ -37,13 +37,18 @@
  */
 
 #include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 #include <limits.h>
 #include <lua.h>
 #include <lauxlib.h>
 
+#if __XTENSA__
 #include "modules.h"
+#endif
 
 #include "strbuf.h"
 #include "fpconv.h"
@@ -55,11 +60,22 @@
 #endif
 
 #ifndef CJSON_VERSION
-#define CJSON_VERSION   "2.1devel"
+#define CJSON_VERSION   "2.1.0.11"
+#endif
+
+#ifdef _MSC_VER
+#define snprintf sprintf_s
+
+#ifndef isnan
+#include <float.h>
+#define isnan(x) _isnan(x)
+#endif
+
 #endif
 
 #ifdef _MSC_VER
 #define CJSON_EXPORT    __declspec(dllexport)
+#define strncasecmp(x,y,z) _strnicmp(x,y,z)
 #else
 #define CJSON_EXPORT    extern
 #endif
@@ -78,11 +94,39 @@
 #define DEFAULT_DECODE_INVALID_NUMBERS 1
 #define DEFAULT_ENCODE_KEEP_BUFFER 1
 #define DEFAULT_ENCODE_NUMBER_PRECISION 14
+#define DEFAULT_ENCODE_EMPTY_TABLE_AS_OBJECT 1
+#define DEFAULT_DECODE_ARRAY_WITH_ARRAY_MT 0
+#define DEFAULT_DECODE_ALLOW_COMMENTS 0
+#define DEFAULT_ENCODE_ESCAPE_FORWARD_SLASH 1
+#define DEFAULT_ENCODE_SKIP_UNSUPPORTED_VALUE_TYPES 0
+#define DEFAULT_ENCODE_INDENT NULL
+#define DEFAULT_ENCODE_SORT_KEYS 0
 
 #ifdef DISABLE_INVALID_NUMBERS
 #undef DEFAULT_DECODE_INVALID_NUMBERS
 #define DEFAULT_DECODE_INVALID_NUMBERS 0
 #endif
+
+#ifdef _MSC_VER
+/* Microsoft C compiler lacks strncasecmp and strcasecmp. */
+#define strncasecmp _strnicmp
+#define strcasecmp _stricmp
+#endif
+
+#if LONG_MAX > ((1UL << 31) - 1)
+#define json_lightudata_mask(ludata)                                         \
+    ((void *) ((uintptr_t) (ludata) & ((1UL << 47) - 1)))
+
+#else
+#define json_lightudata_mask(ludata)    (ludata)
+#endif
+
+#if LUA_VERSION_NUM >= 502
+#define lua_objlen(L,i)		luaL_len(L, (i))
+#endif
+
+static const char * const *json_empty_array;
+static const char * const *json_array;
 
 typedef enum {
     T_OBJ_BEGIN,
@@ -90,8 +134,8 @@ typedef enum {
     T_ARR_BEGIN,
     T_ARR_END,
     T_STRING,
-    T_INTEGER,
     T_NUMBER,
+    T_INTEGER,
     T_BOOLEAN,
     T_NULL,
     T_COLON,
@@ -108,8 +152,8 @@ static const char *const json_token_type_name[] = {
     "T_ARR_BEGIN",
     "T_ARR_END",
     "T_STRING",
-    "T_INTEGER",
     "T_NUMBER",
+    "T_INTEGER",
     "T_BOOLEAN",
     "T_NULL",
     "T_COLON",
@@ -122,12 +166,64 @@ static const char *const json_token_type_name[] = {
 };
 
 typedef struct {
+    strbuf_t *buf;
+    size_t offset;
+    size_t length;
+    int raw_type;
+    const char *raw_string;
+    size_t raw_string_length;
+    lua_Number raw_number;
+#if LUA_VERSION_NUM >= 503
+    int raw_number_is_integer;
+    lua_Integer raw_integer;
+#endif
+} key_entry_t;
+
+/* Stores all keys for a table when key sorting is enabled.
+ * - buf: buffer holding serialized key strings
+ * - keys: array of key_entry_t pointing into buf
+ * - size: number of keys stored
+ * - capacity: allocated capacity of keys array
+ */
+typedef struct {
+    strbuf_t buf;
+    key_entry_t *keys;
+    size_t size;
+    size_t capacity;
+} keybuf_t;
+
+#define KEYBUF_DEFAULT_CAPACITY 32
+
+static void keybuf_init(keybuf_t *keybuf)
+{
+    memset(keybuf, 0, sizeof(*keybuf));
+    strbuf_init(&keybuf->buf, 0);
+}
+
+static void keybuf_free(keybuf_t *keybuf)
+{
+    strbuf_free(&keybuf->buf);
+    free(keybuf->keys);
+    memset(keybuf, 0, sizeof(*keybuf));
+}
+
+typedef struct {
     json_token_type_t ch2token[256];
     char escape2char[256];  /* Decoding */
+
+    /* Per-config encoding escape table. Initialised from the global
+     * char2escape template, then customised per instance (e.g. by
+     * encode_escape_forward_slash) so that one cjson instance's settings
+     * never leak into another. */
+    const char *char2escape[256];
 
     /* encode_buf is only allocated and used when
      * encode_keep_buffer is set */
     strbuf_t encode_buf;
+
+    /* encode_keybuf is only allocated and used when
+     * encode_sort_keys is set */
+    keybuf_t encode_keybuf;
 
     int encode_sparse_convert;
     int encode_sparse_ratio;
@@ -136,9 +232,16 @@ typedef struct {
     int encode_invalid_numbers;     /* 2 => Encode as "null" */
     int encode_number_precision;
     int encode_keep_buffer;
+    int encode_empty_table_as_object;
+    int encode_escape_forward_slash;
+    const char *encode_indent;
+    int encode_sort_keys;
 
     int decode_invalid_numbers;
     int decode_max_depth;
+    int decode_array_with_array_mt;
+    int decode_allow_comment;
+    int encode_skip_unsupported_value_types;
 } json_config_t;
 
 typedef struct {
@@ -151,17 +254,20 @@ typedef struct {
 
 typedef struct {
     json_token_type_t type;
-    int index;
+    size_t index;
     union {
         const char *string;
         double number;
-        int integer;
+        lua_Integer integer;
         int boolean;
     } value;
-    int string_len;
+    size_t string_len;
 } json_token_t;
 
-static const char *const char2escape[256] = {
+/* Read-only template used to initialise each config's char2escape table.
+ * Per-instance customisation happens on json_config_t.char2escape, never
+ * here. */
+static const char *char2escape_template[256] = {
     "\\u0000", "\\u0001", "\\u0002", "\\u0003",
     "\\u0004", "\\u0005", "\\u0006", "\\u0007",
     "\\b", "\\t", "\\n", "\\u000b",
@@ -199,8 +305,6 @@ static const char *const char2escape[256] = {
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
-
-static int lua_cjson_new(lua_State *l);
 
 /* ===== CONFIGURATION ===== */
 
@@ -252,7 +356,7 @@ static int json_integer_option(lua_State *l, int optindex, int *setting,
 static int json_enum_option(lua_State *l, int optindex, int *setting,
                             const char **options, int bool_true)
 {
-    static const char *const bool_options[] = { "off", "on", NULL };
+    static const char *bool_options[] = { "off", "on", NULL };
 
     if (!options) {
         options = bool_options;
@@ -312,7 +416,45 @@ static int json_cfg_encode_number_precision(lua_State *l)
 {
     json_config_t *cfg = json_arg_init(l, 1);
 
-    return json_integer_option(l, 1, &cfg->encode_number_precision, 1, 14);
+    return json_integer_option(l, 1, &cfg->encode_number_precision, 1, 16);
+}
+
+/* Configures how to treat empty table when encode lua table */
+static int json_cfg_encode_empty_table_as_object(lua_State *l)
+{
+    json_config_t *cfg = json_arg_init(l, 1);
+
+    return json_enum_option(l, 1, &cfg->encode_empty_table_as_object, NULL, 1);
+}
+
+/* Configures how to decode arrays */
+static int json_cfg_decode_array_with_array_mt(lua_State *l)
+{
+    json_config_t *cfg = json_arg_init(l, 1);
+
+    json_enum_option(l, 1, &cfg->decode_array_with_array_mt, NULL, 1);
+
+    return 1;
+}
+
+/* Configures whether decoder allows comments */
+static int json_cfg_decode_allow_comment(lua_State *l)
+{
+    json_config_t *cfg = json_arg_init(l, 1);
+
+    json_enum_option(l, 1, &cfg->decode_allow_comment, NULL, 1);
+
+    return 1;
+}
+
+/* Configure how to treat invalid types */
+static int json_cfg_encode_skip_unsupported_value_types(lua_State *l)
+{
+    json_config_t *cfg = json_arg_init(l, 1);
+
+    json_enum_option(l, 1, &cfg->encode_skip_unsupported_value_types, NULL, 1);
+
+    return 1;
 }
 
 /* Configures JSON encoding buffer persistence */
@@ -336,6 +478,39 @@ static int json_cfg_encode_keep_buffer(lua_State *l)
     return 1;
 }
 
+/* Configure how to indent output */
+static int json_cfg_encode_indent(lua_State *l)
+{
+    json_config_t *cfg = json_arg_init(l, 1);
+
+    if (!lua_isnil(l, 1)) {
+        size_t len;
+        const char *value = luaL_checklstring(l, 1, &len);
+        char *copy = NULL;
+
+        /* The supplied string belongs to Lua and may be garbage collected
+         * once this function returns.  Keep a private copy owned by cfg so
+         * the pointer remains valid for later encode() calls. */
+        if (len > 0) {
+            copy = (char *) malloc(len + 1);
+            if (!copy)
+                luaL_error(l, "Out of memory");
+            memcpy(copy, value, len);
+            copy[len] = '\0';
+        }
+
+        if (cfg->encode_indent)
+            free((void *) cfg->encode_indent);
+
+        /* simplify further checking: empty string => NULL */
+        cfg->encode_indent = copy;
+    }
+
+    lua_pushstring(l, cfg->encode_indent ? cfg->encode_indent : "");
+
+    return 1;
+}
+
 #if defined(DISABLE_INVALID_NUMBERS) && !defined(USE_INTERNAL_FPCONV)
 void json_verify_invalid_number_setting(lua_State *l, int *setting)
 {
@@ -350,7 +525,7 @@ void json_verify_invalid_number_setting(lua_State *l, int *setting)
 
 static int json_cfg_encode_invalid_numbers(lua_State *l)
 {
-    static const char *const options[] = { "off", "on", "null", NULL };
+    static const char *options[] = { "off", "on", "null", NULL };
     json_config_t *cfg = json_arg_init(l, 1);
 
     json_enum_option(l, 1, &cfg->encode_invalid_numbers, options, 1);
@@ -371,13 +546,55 @@ static int json_cfg_decode_invalid_numbers(lua_State *l)
     return 1;
 }
 
+static int json_cfg_encode_escape_forward_slash(lua_State *l)
+{
+    int            ret;
+    json_config_t *cfg = json_arg_init(l, 1);
+
+    ret = json_enum_option(l, 1, &cfg->encode_escape_forward_slash, NULL, 1);
+    if (cfg->encode_escape_forward_slash) {
+        cfg->char2escape['/'] = "\\/";
+    } else {
+        cfg->char2escape['/'] = NULL;
+    }
+    return ret;
+}
+
+static int json_cfg_encode_sort_keys(lua_State *l)
+{
+    json_config_t *cfg = json_arg_init(l, 1);
+    int old_value;
+
+    old_value = cfg->encode_sort_keys;
+
+    json_enum_option(l, 1, &cfg->encode_sort_keys, NULL, 1);
+
+    /* Init / free the keybuf if the setting has changed */
+    if (old_value ^ cfg->encode_sort_keys) {
+        if (cfg->encode_sort_keys) {
+            keybuf_init(&cfg->encode_keybuf);
+        } else {
+            keybuf_free(&cfg->encode_keybuf);
+        }
+    }
+
+    return 1;
+}
+
 static int json_destroy_config(lua_State *l)
 {
     json_config_t *cfg;
 
     cfg = (json_config_t *)lua_touserdata(l, 1);
-    if (cfg)
+    if (cfg) {
         strbuf_free(&cfg->encode_buf);
+        keybuf_free(&cfg->encode_keybuf);
+
+        if (cfg->encode_indent) {
+            free((void *) cfg->encode_indent);
+            cfg->encode_indent = NULL;
+        }
+    }
     cfg = NULL;
 
     return 0;
@@ -389,6 +606,10 @@ static void json_create_config(lua_State *l)
     int i;
 
     cfg = (json_config_t *)lua_newuserdata(l, sizeof(*cfg));
+    if (!cfg)
+        abort();
+
+    memset(cfg, 0, sizeof(*cfg));
 
     /* Create GC method to clean up strbuf */
     lua_newtable(l);
@@ -405,6 +626,21 @@ static void json_create_config(lua_State *l)
     cfg->decode_invalid_numbers = DEFAULT_DECODE_INVALID_NUMBERS;
     cfg->encode_keep_buffer = DEFAULT_ENCODE_KEEP_BUFFER;
     cfg->encode_number_precision = DEFAULT_ENCODE_NUMBER_PRECISION;
+    cfg->encode_empty_table_as_object = DEFAULT_ENCODE_EMPTY_TABLE_AS_OBJECT;
+    cfg->decode_array_with_array_mt = DEFAULT_DECODE_ARRAY_WITH_ARRAY_MT;
+    cfg->decode_allow_comment = DEFAULT_DECODE_ALLOW_COMMENTS;
+    cfg->encode_escape_forward_slash = DEFAULT_ENCODE_ESCAPE_FORWARD_SLASH;
+    cfg->encode_skip_unsupported_value_types = DEFAULT_ENCODE_SKIP_UNSUPPORTED_VALUE_TYPES;
+    cfg->encode_indent = DEFAULT_ENCODE_INDENT;
+    cfg->encode_sort_keys = DEFAULT_ENCODE_SORT_KEYS;
+
+    /* Seed this instance's escape table from the shared template, then
+     * apply the per-instance forward-slash setting. Mutating cfg->char2escape
+     * (instead of a global) keeps each cjson instance independent. */
+    memcpy(cfg->char2escape, char2escape_template, sizeof(cfg->char2escape));
+    if (!cfg->encode_escape_forward_slash) {
+        cfg->char2escape['/'] = NULL;
+    }        
 
 #if DEFAULT_ENCODE_KEEP_BUFFER > 0
     strbuf_init(&cfg->encode_buf, 0);
@@ -467,13 +703,8 @@ static void json_encode_exception(lua_State *l, json_config_t *cfg, strbuf_t *js
                   lua_typename(l, lua_type(l, lindex)), reason);
 }
 
-/* json_append_string args:
- * - lua_State
- * - JSON strbuf
- * - String (Lua stack index)
- *
- * Returns nothing. Doesn't remove string from Lua stack */
-static void json_append_string(lua_State *l, strbuf_t *json, int lindex)
+static void json_append_string_contents(lua_State *l, json_config_t *cfg,
+                                        strbuf_t *json, int lindex)
 {
     const char *escstr;
     const char *str;
@@ -486,17 +717,31 @@ static void json_append_string(lua_State *l, strbuf_t *json, int lindex)
      * This buffer is reused constantly for small strings
      * If there are any excess pages, they won't be hit anyway.
      * This gains ~5% speedup. */
-    strbuf_ensure_empty_length(json, len * 6 + 2);
+    if (len >= SIZE_MAX / 6)
+        abort(); /* Overflow check */
+    strbuf_ensure_empty_length(json, len * 6);
 
-    strbuf_append_char_unsafe(json, '\"');
     for (i = 0; i < len; i++) {
-        escstr = char2escape[(unsigned char)str[i]];
+        escstr = cfg->char2escape[(unsigned char)str[i]];
         if (escstr)
             strbuf_append_string(json, escstr);
         else
             strbuf_append_char_unsafe(json, str[i]);
     }
-    strbuf_append_char_unsafe(json, '\"');
+}
+
+/* json_append_string args:
+ * - lua_State
+ * - JSON strbuf
+ * - String (Lua stack index)
+ *
+ * Returns nothing. Doesn't remove string from Lua stack */
+static void json_append_string(lua_State *l, json_config_t *cfg,
+                               strbuf_t *json, int lindex)
+{
+    strbuf_append_char(json, '\"');
+    json_append_string_contents(l, cfg, json, lindex);
+    strbuf_append_char(json, '\"');
 }
 
 /* Find the size of the array on the top of the Lua stack
@@ -569,94 +814,231 @@ static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
                current_depth);
 }
 
-static void json_append_data(lua_State *l, json_config_t *cfg,
+static int json_append_data(lua_State *l, json_config_t *cfg,
                              int current_depth, strbuf_t *json);
+
+static void json_append_newline_and_indent(strbuf_t *json, json_config_t *cfg, int depth)
+{
+    int i;
+    strbuf_append_char(json, '\n');
+    for (i = 0; i < depth; i++)
+        strbuf_append_string(json, cfg->encode_indent);
+}
 
 /* json_append_array args:
  * - lua_State
  * - JSON strbuf
- * - Size of passwd Lua array (top of stack) */
+ * - Size of passed Lua array (top of stack) */
 static void json_append_array(lua_State *l, json_config_t *cfg, int current_depth,
-                              strbuf_t *json, int array_length)
+                              strbuf_t *json, int array_length, int raw)
 {
-    int comma, i;
+    int comma, i, json_pos, err;
+    int has_items = 0;
 
     strbuf_append_char(json, '[');
 
     comma = 0;
     for (i = 1; i <= array_length; i++) {
-        if (comma)
-            strbuf_append_char(json, ',');
-        else
-            comma = 1;
+        has_items = 1;
 
-        lua_rawgeti(l, -1, i);
-        json_append_data(l, cfg, current_depth, json);
+        json_pos = strbuf_length(json);
+        if (comma++ > 0)
+            strbuf_append_char(json, ',');
+
+        if (cfg->encode_indent)
+            json_append_newline_and_indent(json, cfg, current_depth);
+
+        if (raw) {
+            lua_rawgeti(l, -1, i);
+        } else {
+#if LUA_VERSION_NUM >= 503
+            lua_geti(l, -1, i);
+#else
+            lua_pushinteger(l, i);
+            lua_gettable(l, -2);
+#endif
+        }
+
+        err = json_append_data(l, cfg, current_depth, json);
+        if (err) {
+            strbuf_set_length(json, json_pos);
+            if (comma == 1) {
+                comma = 0;
+            }
+        }
         lua_pop(l, 1);
     }
+
+    if (has_items && cfg->encode_indent)
+        json_append_newline_and_indent(json, cfg, current_depth-1);
 
     strbuf_append_char(json, ']');
 }
 
 static void json_append_number(lua_State *l, json_config_t *cfg,
-                               strbuf_t *json, int lindex)
+                               strbuf_t *json, strbuf_t *error_json,
+                               int lindex)
 {
+    int len;
+    double num;
+
+#if LUA_VERSION_NUM >= 503
     if (lua_isinteger(l, lindex)) {
-        char buf[FPCONV_G_FMT_BUFSIZE];
-        int num = lua_tointeger(l, lindex);
-        int len;
-        char *c, *cc;
-
-        sprintf(buf,"%d",num);
-        len = strlen(buf);
-        c = strbuf_empty_ptr(json);
-        cc = buf;
-        while (*cc) {
-            *c++ = *cc;
-            cc++;
-        }
+        lua_Integer num = lua_tointeger(l, lindex);
+        strbuf_ensure_empty_length(json, FPCONV_G_FMT_BUFSIZE); /* max length of int64 is 19 */
+        len = sprintf(strbuf_empty_ptr(json), LUA_INTEGER_FMT, num);
         strbuf_extend_length(json, len);
-    } else {
-        double num = lua_tonumber(l, lindex);
-        int len;
-
-        if (cfg->encode_invalid_numbers == 0) {
-            /* Prevent encoding invalid numbers */
-            if (isinf(num) || isnan(num))
-                json_encode_exception(l, cfg, json, lindex,
-                                      "must not be NaN or Infinity");
-        } else if (cfg->encode_invalid_numbers == 1) {
-            /* Encode NaN/Infinity separately to ensure Javascript compatible
-             * values are used. */
-            if (isnan(num)) {
-                strbuf_append_mem(json, "NaN", 3);
-                return;
-            }
-            if (isinf(num)) {
-                if (num < 0)
-                    strbuf_append_mem(json, "-Infinity", 9);
-                else
-                    strbuf_append_mem(json, "Infinity", 8);
-                return;
-            }
-        } else {
-            /* Encode invalid numbers as "null" */
-            if (isinf(num) || isnan(num)) {
-                strbuf_append_mem(json, "null", 4);
-                return;
-            }
-        }
-
-        strbuf_ensure_empty_length(json, FPCONV_G_FMT_BUFSIZE);
-        len = fpconv_g_fmt(strbuf_empty_ptr(json), num, cfg->encode_number_precision);
-        strbuf_extend_length(json, len);
+        return;
     }
+#endif
+    num = lua_tonumber(l, lindex);
+
+    if (cfg->encode_invalid_numbers == 0) {
+        /* Prevent encoding invalid numbers */
+        if (isinf(num) || isnan(num))
+            json_encode_exception(l, cfg, error_json, lindex,
+                                  "must not be NaN or Infinity");
+    } else if (cfg->encode_invalid_numbers == 1) {
+        /* Encode NaN/Infinity separately to ensure Javascript compatible
+         * values are used. */
+        if (isnan(num)) {
+            strbuf_append_mem(json, "NaN", 3);
+            return;
+        }
+        if (isinf(num)) {
+            if (num < 0)
+                strbuf_append_mem(json, "-Infinity", 9);
+            else
+                strbuf_append_mem(json, "Infinity", 8);
+            return;
+        }
+    } else {
+        /* Encode invalid numbers as "null" */
+        if (isinf(num) || isnan(num)) {
+            strbuf_append_mem(json, "null", 4);
+            return;
+        }
+    }
+
+    strbuf_ensure_empty_length(json, FPCONV_G_FMT_BUFSIZE);
+    len = fpconv_g_fmt(strbuf_empty_ptr(json), num, cfg->encode_number_precision);
+    strbuf_extend_length(json, len);
+}
+
+static void keybuf_reserve_entry(lua_State *l, json_config_t *cfg,
+                                 keybuf_t *keybuf, strbuf_t *json,
+                                 int lindex)
+{
+    key_entry_t *keys;
+    size_t capacity;
+
+    if (keybuf->size < keybuf->capacity)
+        return;
+
+    if (keybuf->capacity == 0) {
+        capacity = KEYBUF_DEFAULT_CAPACITY;
+    } else {
+        if (keybuf->capacity > SIZE_MAX / 2)
+            json_encode_exception(l, cfg, json, lindex,
+                                  "too many object keys");
+
+        capacity = keybuf->capacity * 2;
+    }
+
+    if (capacity > SIZE_MAX / sizeof(*keys))
+        json_encode_exception(l, cfg, json, lindex,
+                              "too many object keys");
+
+    keys = realloc(keybuf->keys, capacity * sizeof(*keys));
+    if (!keys)
+        json_encode_exception(l, cfg, json, lindex, "out of memory");
+
+    keybuf->keys = keys;
+    keybuf->capacity = capacity;
+}
+
+static const char *key_entry_sort_string(const key_entry_t *key,
+                                         size_t *length)
+{
+    if (key->raw_type == LUA_TSTRING) {
+        *length = key->raw_string_length;
+        return key->raw_string;
+    }
+
+    *length = key->length;
+    return key->buf->buf + key->offset;
+}
+
+/* Compare key_entry_t for qsort */
+static int cmp_key_entries(const void *a, const void *b)
+{
+    const key_entry_t *ka = a;
+    const key_entry_t *kb = b;
+    const char *ka_string;
+    const char *kb_string;
+    size_t ka_length;
+    size_t kb_length;
+    size_t min_length;
+    int res;
+
+    ka_string = key_entry_sort_string(ka, &ka_length);
+    kb_string = key_entry_sort_string(kb, &kb_length);
+    min_length = ka_length < kb_length ? ka_length : kb_length;
+    res = memcmp(ka_string, kb_string, min_length);
+    if (res)
+        return res;
+
+    if (ka_length < kb_length)
+        return -1;
+
+    if (ka_length > kb_length)
+        return 1;
+
+    if (ka->raw_type < kb->raw_type)
+        return -1;
+
+    if (ka->raw_type > kb->raw_type)
+        return 1;
+
+    /* Distinct numbers may round to the same serialized key. */
+    if (ka->raw_type == LUA_TNUMBER) {
+#if LUA_VERSION_NUM >= 503
+        /* Order integer keys first without converting them to doubles. */
+        if (ka->raw_number_is_integer != kb->raw_number_is_integer)
+            return ka->raw_number_is_integer ? -1 : 1;
+
+        if (ka->raw_number_is_integer) {
+            if (ka->raw_integer < kb->raw_integer)
+                return -1;
+
+            if (ka->raw_integer > kb->raw_integer)
+                return 1;
+
+            return 0;
+        }
+#endif
+        if (ka->raw_number < kb->raw_number)
+            return -1;
+
+        if (ka->raw_number > kb->raw_number)
+            return 1;
+    }
+
+    return 0;
 }
 
 static void json_append_object(lua_State *l, json_config_t *cfg,
                                int current_depth, strbuf_t *json)
 {
-    int comma, keytype;
+    int comma, keytype, json_pos, err;
+    int has_items = 0;
+    keybuf_t *keybuf;
+    key_entry_t key_entry;
+    key_entry_t *current_key;
+    size_t init_keybuf_size;
+    size_t init_keybuf_length;
+    size_t keys_count;
+    size_t i;
 
     /* Object */
     strbuf_append_char(json, '{');
@@ -664,48 +1046,156 @@ static void json_append_object(lua_State *l, json_config_t *cfg,
     lua_pushnil(l);
     /* table, startkey */
     comma = 0;
-    while (lua_next(l, -2) != 0) {
-        if (comma)
-            strbuf_append_char(json, ',');
-        else
-            comma = 1;
+    if (cfg->encode_sort_keys) {
+        keybuf = &cfg->encode_keybuf;
+        init_keybuf_size = keybuf->size;
+        init_keybuf_length = strbuf_length(&keybuf->buf);
 
-        /* table, key, value */
-        keytype = lua_type(l, -2);
-        if (keytype == LUA_TNUMBER) {
-            strbuf_append_char(json, '"');
-            json_append_number(l, cfg, json, -2);
-            strbuf_append_mem(json, "\":", 2);
-        } else if (keytype == LUA_TSTRING) {
-            json_append_string(l, json, -2);
-            strbuf_append_char(json, ':');
-        } else {
-            json_encode_exception(l, cfg, json, -2,
-                                  "table key must be a number or string");
-            /* never returns */
+        /* Collect keys into keybuf */
+        while (lua_next(l, -2) != 0) {
+            has_items = 1;
+            keybuf_reserve_entry(l, cfg, keybuf, json, -1);
+
+            keytype = lua_type(l, -2);
+            memset(&key_entry, 0, sizeof(key_entry));
+            key_entry.buf = &keybuf->buf;
+            key_entry.offset = strbuf_length(&keybuf->buf);
+            key_entry.raw_type = keytype;
+
+            if (keytype == LUA_TSTRING) {
+                key_entry.raw_string = lua_tolstring(l, -2,
+                        &key_entry.raw_string_length);
+                json_append_string_contents(l, cfg, &keybuf->buf, -2);
+            } else if (keytype == LUA_TNUMBER) {
+                json_append_number(l, cfg, &keybuf->buf, json, -2);
+#if LUA_VERSION_NUM >= 503
+                key_entry.raw_number_is_integer = lua_isinteger(l, -2);
+                if (key_entry.raw_number_is_integer)
+                    key_entry.raw_integer = lua_tointeger(l, -2);
+                else
+#endif
+                    key_entry.raw_number = lua_tonumber(l, -2);
+            } else {
+                json_encode_exception(l, cfg, json, -2,
+                        "table key must be number or string");
+            }
+
+            key_entry.length = strbuf_length(&keybuf->buf) - key_entry.offset;
+            keybuf->keys[keybuf->size++] = key_entry;
+            lua_pop(l, 1);
         }
 
-        /* table, key, value */
-        json_append_data(l, cfg, current_depth, json);
-        lua_pop(l, 1);
-        /* table, key */
+        keys_count = keybuf->size - init_keybuf_size;
+        if (keys_count > 1) {
+            qsort(keybuf->keys + init_keybuf_size, keys_count,
+                    sizeof (key_entry_t), cmp_key_entries);
+        }
+
+        for (i = init_keybuf_size; i < init_keybuf_size + keys_count; i++) {
+            current_key = &keybuf->keys[i];
+            json_pos = strbuf_length(json);
+            if (comma++ > 0)
+                strbuf_append_char(json, ',');
+
+            if (cfg->encode_indent)
+                json_append_newline_and_indent(json, cfg, current_depth);
+
+            strbuf_ensure_empty_length(json, current_key->length + 3);
+            strbuf_append_char_unsafe(json, '"');
+            strbuf_append_mem_unsafe(json, keybuf->buf.buf + current_key->offset,
+                    current_key->length);
+            strbuf_append_mem_unsafe(json, "\":", 2);
+
+            if (cfg->encode_indent)
+                strbuf_append_char(json, ' ');
+
+            if (current_key->raw_type == LUA_TSTRING) {
+                lua_pushlstring(l, current_key->raw_string,
+                                current_key->raw_string_length);
+            } else {
+#if LUA_VERSION_NUM >= 503
+                if (current_key->raw_number_is_integer)
+                    lua_pushinteger(l, current_key->raw_integer);
+                else
+#endif
+                    lua_pushnumber(l, current_key->raw_number);
+            }
+
+            lua_rawget(l, -2);
+            err = json_append_data(l, cfg, current_depth, json);
+            if (err) {
+                strbuf_set_length(json, json_pos);
+                if (comma == 1)
+                    comma = 0;
+            }
+            lua_pop(l, 1);
+        }
+        /* Resize encode_keybuf to reuse allocated memory for forward keys */
+        strbuf_set_length(&keybuf->buf, init_keybuf_length);
+        keybuf->size = init_keybuf_size;
+    } else {
+        while (lua_next(l, -2) != 0) {
+            has_items = 1;
+
+            json_pos = strbuf_length(json);
+            if (comma++ > 0)
+                strbuf_append_char(json, ',');
+
+            if (cfg->encode_indent)
+                json_append_newline_and_indent(json, cfg, current_depth);
+
+            /* table, key, value */
+            keytype = lua_type(l, -2);
+            if (keytype == LUA_TNUMBER) {
+                strbuf_append_char(json, '"');
+                json_append_number(l, cfg, json, json, -2);
+                strbuf_append_mem(json, "\":", 2);
+            } else if (keytype == LUA_TSTRING) {
+                json_append_string(l, cfg, json, -2);
+                strbuf_append_char(json, ':');
+            } else {
+                json_encode_exception(l, cfg, json, -2,
+                                      "table key must be a number or string");
+                /* never returns */
+            }
+            if (cfg->encode_indent)
+                strbuf_append_char(json, ' ');
+
+            /* table, key, value */
+            err = json_append_data(l, cfg, current_depth, json);
+            if (err) {
+                strbuf_set_length(json, json_pos);
+                if (comma == 1) {
+                    comma = 0;
+                }
+            }
+
+            lua_pop(l, 1);
+            /* table, key */
+        }
     }
+
+    if (has_items && cfg->encode_indent)
+        json_append_newline_and_indent(json, cfg, current_depth-1);
 
     strbuf_append_char(json, '}');
 }
 
-/* Serialise Lua data into JSON string. */
-static void json_append_data(lua_State *l, json_config_t *cfg,
+/* Serialise Lua data into JSON string. Return 1 if error an error happened, else 0 */
+static int json_append_data(lua_State *l, json_config_t *cfg,
                              int current_depth, strbuf_t *json)
 {
     int len;
+    int as_array = 0;
+    int has_metatable;
+    int raw = 1;
 
     switch (lua_type(l, -1)) {
     case LUA_TSTRING:
-        json_append_string(l, json, -1);
+        json_append_string(l, cfg, json, -1);
         break;
     case LUA_TNUMBER:
-        json_append_number(l, cfg, json, -1);
+        json_append_number(l, cfg, json, json, -1);
         break;
     case LUA_TBOOLEAN:
         if (lua_toboolean(l, -1))
@@ -716,11 +1206,55 @@ static void json_append_data(lua_State *l, json_config_t *cfg,
     case LUA_TTABLE:
         current_depth++;
         json_check_encode_depth(l, cfg, current_depth, json);
-        len = lua_array_length(l, cfg, json);
-        if (len > 0)
-            json_append_array(l, cfg, current_depth, json, len);
-        else
-            json_append_object(l, cfg, current_depth, json);
+
+        has_metatable = lua_getmetatable(l, -1);
+
+        if (has_metatable) {
+            lua_pushlightuserdata(l, json_lightudata_mask(&json_array));
+            lua_rawget(l, LUA_REGISTRYINDEX);
+            as_array = lua_rawequal(l, -1, -2);
+            if (as_array) {
+                raw = 1;
+                lua_pop(l, 2);
+                len = lua_objlen(l, -1);
+            } else {
+                raw = 0;
+                lua_pop(l, 2);
+                if (luaL_getmetafield(l, -1, "__len")) {
+                    lua_pushvalue(l, -2);
+                    lua_call(l, 1, 1);
+                    len = lua_tonumber(l, -1);
+                    lua_pop(l, 1);
+                    as_array = 1;
+                }
+            }
+        }
+
+        if (as_array) {
+            json_append_array(l, cfg, current_depth, json, len, raw);
+        } else {
+            len = lua_array_length(l, cfg, json);
+
+            if (len > 0 || (len == 0 && !cfg->encode_empty_table_as_object)) {
+                json_append_array(l, cfg, current_depth, json, len, raw);
+            } else {
+                if (has_metatable) {
+                    lua_getmetatable(l, -1);
+                    lua_pushlightuserdata(l, json_lightudata_mask(
+                                          &json_empty_array));
+                    lua_rawget(l, LUA_REGISTRYINDEX);
+                    as_array = lua_rawequal(l, -1, -2);
+                    lua_pop(l, 2); /* pop pointer + metatable */
+                    if (as_array) {
+                        len = lua_objlen(l, -1);
+                        raw = 1;
+                        json_append_array(l, cfg, current_depth, json, len, raw);
+                        break;
+                    }
+                }
+                json_append_object(l, cfg, current_depth, json);
+            }
+        }
         break;
     case LUA_TNIL:
         strbuf_append_mem(json, "null", 4);
@@ -728,14 +1262,22 @@ static void json_append_data(lua_State *l, json_config_t *cfg,
     case LUA_TLIGHTUSERDATA:
         if (lua_touserdata(l, -1) == NULL) {
             strbuf_append_mem(json, "null", 4);
-            break;
+        } else if (lua_touserdata(l, -1) == json_lightudata_mask(&json_array)) {
+            json_append_array(l, cfg, current_depth, json, 0, 1);
         }
+        break;
     default:
         /* Remaining types (LUA_TFUNCTION, LUA_TUSERDATA, LUA_TTHREAD,
          * and LUA_TLIGHTUSERDATA) cannot be serialised */
-        json_encode_exception(l, cfg, json, -1, "type not supported");
+        if (cfg->encode_skip_unsupported_value_types) {
+            return 1;
+        } else {
+            json_encode_exception(l, cfg, json, -1, "type not supported");
+        }
+
         /* never returns */
     }
+    return 0;
 }
 
 static int json_encode(lua_State *l)
@@ -744,7 +1286,7 @@ static int json_encode(lua_State *l)
     strbuf_t local_encode_buf;
     strbuf_t *encode_buf;
     char *json;
-    int len;
+    size_t len;
 
     luaL_argcheck(l, lua_gettop(l) == 1, 1, "expected 1 argument");
 
@@ -758,6 +1300,15 @@ static int json_encode(lua_State *l)
         strbuf_reset(encode_buf);
     }
 
+    if (cfg->encode_sort_keys) {
+        /* Reuse existing keybuf */
+        if (!strbuf_allocated(&cfg->encode_keybuf.buf))
+            keybuf_init(&cfg->encode_keybuf);
+        else
+            strbuf_reset(&cfg->encode_keybuf.buf);
+        cfg->encode_keybuf.size = 0;
+    }
+
     json_append_data(l, cfg, 0, encode_buf);
     json = strbuf_string(encode_buf, &len);
 
@@ -765,6 +1316,12 @@ static int json_encode(lua_State *l)
 
     if (!cfg->encode_keep_buffer)
         strbuf_free(encode_buf);
+
+    /* Free keybuf if it is too large */
+    if (cfg->encode_sort_keys &&
+        cfg->encode_keybuf.capacity > KEYBUF_DEFAULT_CAPACITY*8) {
+        keybuf_free(&cfg->encode_keybuf);
+    }
 
     return 1;
 }
@@ -1034,35 +1591,27 @@ static int json_is_invalid_number(json_parse_t *json)
 static void json_next_number_token(json_parse_t *json, json_token_t *token)
 {
     char *endptr;
-
-    char buff[FPCONV_G_FMT_BUFSIZE];
-    char *cc,*cb;
-    int is_int = 1;
-    cc = (char *)json->ptr;
-    cb = buff;
-    while (*cc && (*cc != ' ') && (*cc != ',') && (*cc != '}')) {
-        if ((*cc >= '0') && (*cc <= '9')) {
-            *cb++ = *cc;
-        } else {
-            is_int = 0;
-            break;
-        }
-        cc++;
-    }
-    *cb = 0x00;
-
-    if (is_int) {
-        token->type = T_INTEGER;
-        token->value.integer = atoi(buff);
-        json->ptr = cc;
-    } else {
+    long long tmpval = strtoll(json->ptr, &endptr, 10);
+    if (json->ptr == endptr || *endptr == '.' || *endptr == 'e' ||
+        *endptr == 'E' || *endptr == 'x') {
         token->type = T_NUMBER;
         token->value.number = fpconv_strtod(json->ptr, &endptr);
-        if (json->ptr == endptr)
+        if (json->ptr == endptr) {
             json_set_token_error(token, json, "invalid number");
-        else
-            json->ptr = endptr;     /* Skip the processed number */
+            return;
+        }
+    } else if (tmpval > PTRDIFF_MAX || tmpval < PTRDIFF_MIN) {
+        /* Typical Lua builds typedef ptrdiff_t to lua_Integer. If tmpval is
+         * outside the range of that type, we need to use T_NUMBER to avoid
+         * truncation.
+         */
+        token->type = T_NUMBER;
+        token->value.number = tmpval;
+    } else {
+        token->type = T_INTEGER;
+        token->value.integer = tmpval;
     }
+    json->ptr = endptr;     /* Skip the processed number */
 
     return;
 }
@@ -1076,13 +1625,46 @@ static void json_next_token(json_parse_t *json, json_token_t *token)
     const json_token_type_t *ch2token = json->cfg->ch2token;
     int ch;
 
-    /* Eat whitespace. */
     while (1) {
-        ch = (unsigned char)*(json->ptr);
-        token->type = ch2token[ch];
-        if (token->type != T_WHITESPACE)
+        /* Eat whitespace. */
+        while (1) {
+            ch = (unsigned char)*(json->ptr);
+            token->type = ch2token[ch];
+            if (token->type != T_WHITESPACE)
+                break;
+            json->ptr++;
+        }
+
+        if (!json->cfg->decode_allow_comment)
             break;
-        json->ptr++;
+
+        /* Eat comments. */
+        if ((unsigned char)json->ptr[0] != '/' ||
+            ((unsigned char)json->ptr[1] != '/' &&
+            (unsigned char)json->ptr[1] != '*')) {
+            break;
+        }
+
+        if (json->ptr[1] == '/') {
+            /* Handle single-line comment */
+            json->ptr += 2;
+            while (*json->ptr != '\0' && *json->ptr != '\n')
+                json->ptr++;
+        } else {
+            /* Handle multi-line comment */
+            json->ptr += 2;
+            while (1) {
+                if (*json->ptr == '\0') {
+                    json_set_token_error(token, json, "unclosed multi-line comment");
+                    return;
+                }
+                if (json->ptr[0] == '*' && json->ptr[1] == '/') {
+                    json->ptr += 2;
+                    break;
+                }
+                json->ptr++;
+            }
+        }
     }
 
     /* Store location of new token. Required when throwing errors
@@ -1254,6 +1836,13 @@ static void json_parse_array_context(lua_State *l, json_parse_t *json)
 
     lua_newtable(l);
 
+    /* set array_mt on the table at the top of the stack */
+    if (json->cfg->decode_array_with_array_mt) {
+        lua_pushlightuserdata(l, json_lightudata_mask(&json_array));
+        lua_rawget(l, LUA_REGISTRYINDEX);
+        lua_setmetatable(l, -2);
+    }
+
     json_next_token(json, &token);
 
     /* Handle empty arrays */
@@ -1288,11 +1877,11 @@ static void json_process_value(lua_State *l, json_parse_t *json,
     case T_STRING:
         lua_pushlstring(l, token->value.string, token->string_len);
         break;;
-    case T_INTEGER:
-        lua_pushinteger(l, token->value.integer);
-        break;;
     case T_NUMBER:
         lua_pushnumber(l, token->value.number);
+        break;;
+    case T_INTEGER:
+        lua_pushinteger(l, token->value.integer);
         break;;
     case T_BOOLEAN:
         lua_pushboolean(l, token->value.boolean);
@@ -1356,11 +1945,13 @@ static int json_decode(lua_State *l)
 /* ===== INITIALISATION ===== */
 
 #if !defined(LUA_VERSION_NUM) || LUA_VERSION_NUM < 502
-/* Compatibility for Lua 5.1.
+/* Compatibility for Lua 5.1 and older LuaJIT.
  *
- * luaL_setfuncs() is used to create a module table where the functions have
- * json_config_t as their first upvalue. Code borrowed from Lua 5.2 source. */
-static void luaL_setfuncs (lua_State *l, const luaL_Reg *reg, int nup)
+ * compat_luaL_setfuncs() is used to create a module table where the functions
+ * have json_config_t as their first upvalue. Code borrowed from Lua 5.2
+ * source's luaL_setfuncs().
+ */
+static void compat_luaL_setfuncs(lua_State *l, const luaL_Reg *reg, int nup)
 {
     int i;
 
@@ -1373,6 +1964,8 @@ static void luaL_setfuncs (lua_State *l, const luaL_Reg *reg, int nup)
     }
     lua_pop(l, nup);  /* remove upvalues */
 }
+#else
+#define compat_luaL_setfuncs(L, reg, nup) luaL_setfuncs(L, reg, nup)
 #endif
 
 /* Call target function in protected mode with all supplied args.
@@ -1403,36 +1996,80 @@ static int json_protect_conversion(lua_State *l)
     return luaL_error(l, "Memory allocation error in CJSON protected call");
 }
 
-static const luaL_Reg reg[] = {
-    { "encode", json_encode },
-    { "decode", json_decode },
-    { "encode_sparse_array", json_cfg_encode_sparse_array },
-    { "encode_max_depth", json_cfg_encode_max_depth },
-    { "decode_max_depth", json_cfg_decode_max_depth },
-    { "encode_number_precision", json_cfg_encode_number_precision },
-    { "encode_keep_buffer", json_cfg_encode_keep_buffer },
-    { "encode_invalid_numbers", json_cfg_encode_invalid_numbers },
-    { "decode_invalid_numbers", json_cfg_decode_invalid_numbers },
-    { "new", lua_cjson_new },
-    { NULL, NULL }
-};
-
 /* Return cjson module table */
 static int lua_cjson_new(lua_State *l)
 {
+    luaL_Reg reg[] = {
+        { "encode", json_encode },
+        { "decode", json_decode },
+        { "encode_empty_table_as_object", json_cfg_encode_empty_table_as_object },
+        { "decode_array_with_array_mt", json_cfg_decode_array_with_array_mt },
+        { "decode_allow_comment", json_cfg_decode_allow_comment },
+        { "encode_sparse_array", json_cfg_encode_sparse_array },
+        { "encode_max_depth", json_cfg_encode_max_depth },
+        { "decode_max_depth", json_cfg_decode_max_depth },
+        { "encode_number_precision", json_cfg_encode_number_precision },
+        { "encode_keep_buffer", json_cfg_encode_keep_buffer },
+        { "encode_invalid_numbers", json_cfg_encode_invalid_numbers },
+        { "decode_invalid_numbers", json_cfg_decode_invalid_numbers },
+        { "encode_escape_forward_slash", json_cfg_encode_escape_forward_slash },
+        { "encode_skip_unsupported_value_types", json_cfg_encode_skip_unsupported_value_types },
+        { "encode_indent", json_cfg_encode_indent },
+        { "encode_sort_keys", json_cfg_encode_sort_keys },
+        { "new", lua_cjson_new },
+        { NULL, NULL }
+    };
+
     /* Initialise number conversions */
     fpconv_init();
+
+    /* Test if array metatables are in registry */
+    lua_pushlightuserdata(l, json_lightudata_mask(&json_empty_array));
+    lua_rawget(l, LUA_REGISTRYINDEX);
+    if (lua_isnil(l, -1)) {
+        /* Create array metatables.
+         *
+         * If multiple calls to lua_cjson_new() are made,
+         * this prevents overriding the tables at the given
+         * registry's index with a new one.
+         */
+        lua_pop(l, 1);
+
+        /* empty_array_mt */
+        lua_pushlightuserdata(l, json_lightudata_mask(&json_empty_array));
+        lua_newtable(l);
+        lua_rawset(l, LUA_REGISTRYINDEX);
+
+        /* array_mt */
+        lua_pushlightuserdata(l, json_lightudata_mask(&json_array));
+        lua_newtable(l);
+        lua_rawset(l, LUA_REGISTRYINDEX);
+    }
 
     /* cjson module table */
     lua_newtable(l);
 
     /* Register functions with config data as upvalue */
     json_create_config(l);
-    luaL_setfuncs(l, reg, 1);
+    compat_luaL_setfuncs(l, reg, 1);
 
     /* Set cjson.null */
     lua_pushlightuserdata(l, NULL);
     lua_setfield(l, -2, "null");
+
+    /* Set cjson.empty_array_mt */
+    lua_pushlightuserdata(l, json_lightudata_mask(&json_empty_array));
+    lua_rawget(l, LUA_REGISTRYINDEX);
+    lua_setfield(l, -2, "empty_array_mt");
+
+    /* Set cjson.array_mt */
+    lua_pushlightuserdata(l, json_lightudata_mask(&json_array));
+    lua_rawget(l, LUA_REGISTRYINDEX);
+    lua_setfield(l, -2, "array_mt");
+
+    /* Set cjson.empty_array */
+    lua_pushlightuserdata(l, json_lightudata_mask(&json_array));
+    lua_setfield(l, -2, "empty_array");
 
     /* Set module name / version fields */
     lua_pushliteral(l, CJSON_MODNAME);
