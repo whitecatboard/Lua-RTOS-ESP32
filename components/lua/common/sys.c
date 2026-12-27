@@ -85,10 +85,10 @@ lua_callback_t *luaS_callback_create(lua_State *L, int index) {
     // Copy callback function to thread
     lua_rawgeti(L, LUA_REGISTRYINDEX, cbref);
     lua_xmove(L, TL, 1);
-    lua_unlock(L);
 
     // Get a copy of the callback
     lua_pushvalue(TL,1);
+    lua_unlock(L);
 
     callback->L = L;
     callback->TL = TL;
